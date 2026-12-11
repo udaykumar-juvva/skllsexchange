@@ -29,42 +29,102 @@ const servers = {
 };
 
 export default function VideoCallModal({ activeCall, onClose }) {
-  const [pc] = useState(() => new RTCPeerConnection(servers));
-  const [callId, setCallId] = useState(activeCall.callId || "");
+  const [callId, setCallId] = useState(activeCall?.callId || "");
   const [status, setStatus] = useState("Initializing camera & mic...");
   const [micOn, setMicOn] = useState(true);
   const [camOn, setCamOn] = useState(true);
   const [copied, setCopied] = useState(false);
 
+  const pcRef = useRef(null);
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const localStreamRef = useRef(null);
+  const candidateQueueRef = useRef([]);
+  const hasRemoteDescRef = useRef(false);
 
   useEffect(() => {
     let isMounted = true;
+    const unsubscribers = [];
+    candidateQueueRef.current = [];
+    hasRemoteDescRef.current = false;
+
+    const flushQueuedCandidates = async (pc) => {
+      while (candidateQueueRef.current.length > 0 && pc.signalingState !== "closed") {
+        const candidateData = candidateQueueRef.current.shift();
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(candidateData));
+        } catch (err) {
+          console.error("Failed to add queued ICE candidate:", err);
+        }
+      }
+    };
+
+    const handleIncomingCandidate = async (pc, candidateData) => {
+      if (!candidateData) return;
+      if (!hasRemoteDescRef.current || !pc.remoteDescription) {
+        candidateQueueRef.current.push(candidateData);
+        return;
+      }
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidateData));
+      } catch (err) {
+        console.error("Failed to add ICE candidate:", err);
+      }
+    };
 
     async function setupWebRTC() {
+      if (!activeCall?.mode) {
+        setStatus("Invalid call configuration.");
+        return;
+      }
+
       try {
         const localStream = await navigator.mediaDevices.getUserMedia({
           video: true,
           audio: true,
         });
-        if (!isMounted) return;
+
+        if (!isMounted) {
+          localStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
 
         localStreamRef.current = localStream;
-        if (localVideoRef.current) localVideoRef.current.srcObject = localStream;
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = localStream;
+        }
+
+        const pc = new RTCPeerConnection(servers);
+        pcRef.current = pc;
 
         localStream.getTracks().forEach((track) => {
           pc.addTrack(track, localStream);
         });
 
         const remoteStream = new MediaStream();
+        if (remoteVideoRef.current) {
+          remoteVideoRef.current.srcObject = remoteStream;
+        }
+
         pc.ontrack = (event) => {
-          event.streams[0].getTracks().forEach((track) => {
-            remoteStream.addTrack(track);
-          });
-          if (remoteVideoRef.current) remoteVideoRef.current.srcObject = remoteStream;
+          if (!isMounted) return;
+          if (event.streams && event.streams[0]) {
+            event.streams[0].getTracks().forEach((track) => {
+              if (!remoteStream.getTracks().some((t) => t.id === track.id)) {
+                remoteStream.addTrack(track);
+              }
+            });
+          } else if (event.track) {
+            remoteStream.addTrack(event.track);
+          }
           setStatus("Connected (Encrypted P2P)");
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (!isMounted) return;
+          if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+            setStatus("Connection interrupted. Check network.");
+          }
         };
 
         if (activeCall.mode === "create") {
@@ -73,69 +133,108 @@ export default function VideoCallModal({ activeCall, onClose }) {
           const answerCandidates = collection(callDoc, "answerCandidates");
 
           setCallId(callDoc.id);
-          if (activeCall.onCallCreated) activeCall.onCallCreated(callDoc.id);
+          activeCall.onCallCreated?.(callDoc.id);
 
           pc.onicecandidate = (event) => {
-            if (event.candidate) addDoc(offerCandidates, event.candidate.toJSON());
+            if (event.candidate) {
+              addDoc(offerCandidates, event.candidate.toJSON()).catch((err) =>
+                console.error("Error saving offer ICE candidate:", err)
+              );
+            }
           };
 
           const offerDescription = await pc.createOffer();
+          if (!isMounted) return;
           await pc.setLocalDescription(offerDescription);
+          if (!isMounted) return;
 
           await setDoc(callDoc, {
             offer: { sdp: offerDescription.sdp, type: offerDescription.type },
           });
+          if (!isMounted) return;
+
           setStatus("Waiting for peer to join...");
 
-          onSnapshot(callDoc, (snapshot) => {
+          const unsubCall = onSnapshot(callDoc, async (snapshot) => {
+            if (!isMounted) return;
             const data = snapshot.data();
             if (!pc.currentRemoteDescription && data?.answer) {
               const answerDescription = new RTCSessionDescription(data.answer);
-              pc.setRemoteDescription(answerDescription);
+              await pc.setRemoteDescription(answerDescription);
+              hasRemoteDescRef.current = true;
+              await flushQueuedCandidates(pc);
             }
           });
+          unsubscribers.push(unsubCall);
 
-          onSnapshot(answerCandidates, (snapshot) => {
+          const unsubAnswers = onSnapshot(answerCandidates, (snapshot) => {
+            if (!isMounted) return;
             snapshot.docChanges().forEach((change) => {
               if (change.type === "added") {
-                pc.addIceCandidate(new RTCIceCandidate(change.doc.data()));
+                handleIncomingCandidate(pc, change.doc.data());
               }
             });
           });
+          unsubscribers.push(unsubAnswers);
         } else if (activeCall.mode === "join" && activeCall.callId) {
           const callDoc = doc(db, "calls", activeCall.callId);
           const answerCandidates = collection(callDoc, "answerCandidates");
           const offerCandidates = collection(callDoc, "offerCandidates");
 
           pc.onicecandidate = (event) => {
-            if (event.candidate) addDoc(answerCandidates, event.candidate.toJSON());
+            if (event.candidate) {
+              addDoc(answerCandidates, event.candidate.toJSON()).catch((err) =>
+                console.error("Error saving answer ICE candidate:", err)
+              );
+            }
           };
 
-          const callData = (await getDoc(callDoc)).data();
+          const callSnap = await getDoc(callDoc);
+          if (!isMounted) return;
+
+          const callData = callSnap.data();
           if (!callData?.offer) {
             setStatus("Call session expired or invalid.");
             return;
           }
 
           await pc.setRemoteDescription(new RTCSessionDescription(callData.offer));
+          hasRemoteDescRef.current = true;
+          await flushQueuedCandidates(pc);
+          if (!isMounted) return;
+
           const answerDescription = await pc.createAnswer();
+          if (!isMounted) return;
           await pc.setLocalDescription(answerDescription);
+          if (!isMounted) return;
 
           await updateDoc(callDoc, {
             answer: { type: answerDescription.type, sdp: answerDescription.sdp },
           });
+          if (!isMounted) return;
 
-          onSnapshot(offerCandidates, (snapshot) => {
+          setStatus("Connecting to peer...");
+
+          const unsubOffers = onSnapshot(offerCandidates, (snapshot) => {
+            if (!isMounted) return;
             snapshot.docChanges().forEach((change) => {
               if (change.type === "added") {
-                pc.addIceCandidate(new RTCIceCandidate(change.doc.data()));
+                handleIncomingCandidate(pc, change.doc.data());
               }
             });
           });
+          unsubscribers.push(unsubOffers);
+        } else {
+          setStatus("Missing session ID to join call.");
         }
       } catch (err) {
         console.error("WebRTC Error:", err);
-        setStatus("Camera/Microphone permission denied.");
+        if (!isMounted) return;
+        if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+          setStatus("Camera/Microphone permission denied.");
+        } else {
+          setStatus("Unable to start call. Check media devices or network.");
+        }
       }
     }
 
@@ -143,10 +242,26 @@ export default function VideoCallModal({ activeCall, onClose }) {
 
     return () => {
       isMounted = false;
+      unsubscribers.forEach((unsub) => {
+        try {
+          unsub();
+        } catch (err) {
+          console.error("Unsubscribe error:", err);
+        }
+      });
       localStreamRef.current?.getTracks().forEach((t) => t.stop());
-      pc.close();
+      localStreamRef.current = null;
+      if (localVideoRef.current) localVideoRef.current.srcObject = null;
+      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
+      if (pcRef.current) {
+        pcRef.current.ontrack = null;
+        pcRef.current.onicecandidate = null;
+        pcRef.current.onconnectionstatechange = null;
+        pcRef.current.close();
+        pcRef.current = null;
+      }
     };
-  }, []);
+  }, [activeCall?.mode, activeCall?.callId]);
 
   const toggleMic = () => {
     const track = localStreamRef.current?.getAudioTracks()[0];
@@ -164,10 +279,15 @@ export default function VideoCallModal({ activeCall, onClose }) {
     }
   };
 
-  const copyRoomId = () => {
-    navigator.clipboard.writeText(callId);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const copyRoomId = async () => {
+    if (!callId) return;
+    try {
+      await navigator.clipboard.writeText(callId);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    } catch (err) {
+      console.error("Failed to copy session ID:", err);
+    }
   };
 
   return (
@@ -176,12 +296,13 @@ export default function VideoCallModal({ activeCall, onClose }) {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-800 pb-3">
           <div>
             <h3 className="font-bold text-white text-base">
-              Skill Exchange Session with {activeCall.peerName}
+              Skill Exchange Session with {activeCall?.peerName || "Peer"}
             </h3>
             <p className="text-xs text-emerald-400">{status}</p>
           </div>
           {callId && (
             <button
+              type="button"
               onClick={copyRoomId}
               className="text-xs bg-gray-800 hover:bg-gray-700 border border-gray-700 px-3 py-1.5 rounded-lg flex items-center gap-1.5 text-gray-200"
             >
@@ -217,14 +338,16 @@ export default function VideoCallModal({ activeCall, onClose }) {
               className="w-full h-full object-cover"
             />
             <span className="absolute bottom-2.5 left-2.5 text-[11px] bg-black/70 px-2.5 py-1 rounded-md text-white">
-              {activeCall.peerName}
+              {activeCall?.peerName || "Peer"}
             </span>
           </div>
         </div>
 
         <div className="flex justify-center gap-4 pt-2">
           <button
+            type="button"
             onClick={toggleMic}
+            aria-label={micOn ? "Mute microphone" : "Unmute microphone"}
             className={`p-3.5 rounded-full ${
               micOn
                 ? "bg-gray-800 text-white"
@@ -234,7 +357,9 @@ export default function VideoCallModal({ activeCall, onClose }) {
             {micOn ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
           </button>
           <button
+            type="button"
             onClick={toggleCam}
+            aria-label={camOn ? "Turn camera off" : "Turn camera on"}
             className={`p-3.5 rounded-full ${
               camOn
                 ? "bg-gray-800 text-white"
@@ -244,6 +369,7 @@ export default function VideoCallModal({ activeCall, onClose }) {
             {camOn ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
           </button>
           <button
+            type="button"
             onClick={onClose}
             className="px-6 py-3 rounded-full bg-red-600 hover:bg-red-500 text-white font-semibold text-sm flex items-center gap-2"
           >
